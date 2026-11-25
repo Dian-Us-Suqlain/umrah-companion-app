@@ -130,6 +130,59 @@ service cloud.firestore {
           && request.resource.data.keys().hasOnly(['hash'])
           && request.resource.data.hash is string && request.resource.data.hash.size() == 64;
       }
+
+      // The group's trip (specs/006-trips): every member reads, only admins write. Times are clock strings
+      // with no zone. The same checks are in src/core/trips/model.ts, so the app can explain a refusal first.
+      function memberOfThis() { return signedIn() && uid() in get(groupPath(gid)).data.memberIds; }
+      function isDay(s) { return s is string && s.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'); }
+      function isClock(s) { return s is string && s.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$'); }
+      function words(d, key, max) { return d[key] is string && d[key].size() > 0 && d[key].size() <= max; }
+      function wordsIfAny(d, key, max) { return !(key in d) || words(d, key, max); }
+      function airport(s) { return s is string && s.matches('^[A-Z]{3}$'); }
+
+      match /trip/main {
+        allow read: if memberOfThis();
+        allow delete: if isAdminOf(gid);
+        allow create, update: if isAdminOf(gid)
+          && request.resource.data.keys().hasOnly(['name', 'depart', 'return'])
+          && request.resource.data.keys().hasAll(['name', 'depart', 'return'])
+          && validName(request.resource.data.name)
+          && isDay(request.resource.data.depart) && isDay(request.resource.data.return)
+          && request.resource.data.return >= request.resource.data.depart;
+      }
+
+      match /items/{itemId} {
+        function item() { return request.resource.data; }
+        function flightOnly() { return ['flightNo', 'from', 'to', 'cancelled']; }
+        function validHotel() {
+          return isDay(item().start) && 'end' in item() && isDay(item().end) && item().end >= item().start
+            && !item().keys().hasAny(flightOnly());
+        }
+        // A flight's two times are on two different clocks, so their order is not checked.
+        function validFlight() {
+          return isClock(item().start) && 'end' in item() && isClock(item().end)
+            && item().keys().hasAll(['flightNo', 'from', 'to'])
+            && item().flightNo is string && item().flightNo.size() <= 10
+            && airport(item().from) && airport(item().to) && item().from != item().to
+            && (!('cancelled' in item()) || item().cancelled == true);
+        }
+        function validOther() {
+          return isClock(item().start)
+            && (!('end' in item()) || (isClock(item().end) && item().end >= item().start))
+            && !item().keys().hasAny(flightOnly());
+        }
+        allow read: if memberOfThis();
+        allow delete: if isAdminOf(gid);
+        allow create, update: if isAdminOf(gid)
+          && itemId.size() <= 40
+          && item().keys().hasOnly(['kind', 'title', 'who', 'start', 'end', 'place', 'notes', 'flightNo', 'from', 'to', 'cancelled'])
+          && item().keys().hasAll(['kind', 'title', 'who', 'start'])
+          && words(item(), 'title', 80) && words(item(), 'who', 60)
+          && wordsIfAny(item(), 'place', 120) && wordsIfAny(item(), 'notes', 500)
+          && ((item().kind == 'hotel' && validHotel())
+              || (item().kind == 'flight' && validFlight())
+              || (item().kind in ['transport', 'appointment'] && validOther()));
+      }
     }
 
     match /invites/{hash} {
